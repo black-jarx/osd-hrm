@@ -1,0 +1,98 @@
+name: Build Windows x64
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  APP_NAME: StaffFleetManager
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          architecture: x64
+          cache: true
+          pub-cache: true
+
+      - name: Generate Windows runner if missing
+        if: hashFiles('windows/CMakeLists.txt') == ''
+        run: flutter create --platforms=windows .
+
+      - name: Get dependencies
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze --no-fatal-infos
+
+      - name: Test
+        if: hashFiles('test/**/*_test.dart') != ''
+        run: flutter test
+
+      - name: Build release
+        run: |
+          $buildArgs = @('build', 'windows', '--release')
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -match '^v(\d+\.\d+\.\d+)$') {
+            $buildArgs += "--build-name=$($Matches[1])"
+          }
+          flutter @buildArgs
+
+      # Lets the app start on PCs without the Visual C++ Redistributable
+      - name: Bundle Visual C++ runtime
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -property installationPath
+          $dlls = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\*.dll" |
+            Where-Object Name -in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll' |
+            Sort-Object FullName
+          if (-not $dlls) { throw 'Visual C++ runtime DLLs not found' }
+          $dlls | Copy-Item -Destination build\windows\x64\runner\Release -Force
+
+      - name: Upload build
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.APP_NAME }}-windows-x64
+          path: build/windows/x64/runner/Release/
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.APP_NAME }}-windows-x64
+          path: app
+
+      - name: Zip and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ZIP="$APP_NAME-$GITHUB_REF_NAME-windows-x64.zip"
+          (cd app && zip -r "../$ZIP" .)
+          gh release create "$GITHUB_REF_NAME" "$ZIP" --repo "$GITHUB_REPOSITORY" --generate-notes --verify-tag
